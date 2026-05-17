@@ -1,21 +1,21 @@
-# mirakosta-watch (GitHub Actions版)
+# mirakosta-watch (GitHub Actions + メール通知版)
 
-Hotel MiraCosta (DHM) のキャンセル空きを検出して LINE Messaging API でプッシュ通知する。
-GitHub Actions の `schedule` で5分間隔に実行。
+Hotel MiraCosta (DHM) のキャンセル空きを検出してメールで通知する。
+GitHub Actions の `schedule` で5分間隔に実行(実際は10〜15分間隔のことも)。
 
 ## 構成
 
 ```
 .github/workflows/watch.yml   # スケジュール実行 + state cache管理
-mirakosta_watch.py            # 本体
+mirakosta_watch.py            # 本体 (SMTP送信)
 config.json                   # 監視対象URL/ラベル (非秘匿)
 requirements.txt
 .gitignore
 ```
 
-- **シークレット**: `LINE_CHANNEL_TOKEN` / `LINE_USER_ID` → GitHub Secrets
+- **シークレット**: SMTP接続情報 → GitHub Secrets
 - **状態保存**: `state.json` を Actions cache で run間に引き継ぎ
-- **コスト**: Publicリポジトリなら標準ランナー無料無制限。Privateだと月8,000分超過で課金されるので **Publicリポジトリ推奨**。
+- **コスト**: Publicリポジトリなら無料無制限
 
 -----
 
@@ -34,21 +34,37 @@ git remote add origin git@github.com:YOUR_NAME/mirakosta-watch.git
 git push -u origin main
 ```
 
-### 2. LINE Messaging API の準備
+### 2. メール送信用アカウントを準備
 
-1. <https://developers.line.biz/console/> でプロバイダー&Messaging APIチャネル作成
-1. **Channel access token (long-lived)** を発行
-1. QRコードでBotを友だち追加
-1. **Your user ID** をコピー (`U`から始まる33文字)
+#### Gmail を使う場合 (推奨)
+
+1. Googleアカウントで **2段階認証を有効化**
+1. <https://myaccount.google.com/apppasswords> で **アプリパスワード** を発行
+- アプリ名: 任意(例: `mirakosta-watch`)
+- 16桁のパスワードが表示されるのでコピー
+1. SMTP設定:
+- host: `smtp.gmail.com`
+- port: `587` (STARTTLS) または `465` (SSL)
+- user: 自分のGmailアドレス
+- password: 上で発行したアプリパスワード(通常のパスワードではない)
+
+#### Outlook / 他のSMTPを使う場合
+
+各プロバイダの SMTP 情報を使う。多くは port 587 + STARTTLS。
 
 ### 3. GitHub Secrets 登録
 
 リポジトリ → Settings → Secrets and variables → Actions → **New repository secret**
 
-|Name                |Value          |
-|--------------------|---------------|
-|`LINE_CHANNEL_TOKEN`|チャネルアクセストークン   |
-|`LINE_USER_ID`      |自分のLINE User ID|
+|Name           |Value                |例                                       |
+|---------------|---------------------|----------------------------------------|
+|`SMTP_HOST`    |SMTPサーバ              |`smtp.gmail.com`                        |
+|`SMTP_PORT`    |ポート番号                |`587`                                   |
+|`SMTP_USER`    |ログインID               |`you@gmail.com`                         |
+|`SMTP_PASSWORD`|パスワード(Gmailはアプリパスワード)|`xxxx xxxx xxxx xxxx`                   |
+|`MAIL_FROM`    |送信者アドレス              |`you@gmail.com`                         |
+|`MAIL_TO`      |受信先(カンマ区切り可)         |`you@gmail.com` または `me@a.com,you@b.com`|
+|`SMTP_USE_SSL` |SSL直接接続(任意)          |port 465なら `true`、587なら省略/`false`       |
 
 ### 4. ワークフロー有効化
 
@@ -56,22 +72,22 @@ Actions タブを開いて **I understand my workflows, go ahead and enable them
 
 ### 5. 動作確認
 
-Actions タブ → **MiraCosta Watch** → **Run workflow** をクリックし、
+Actions タブ → **MiraCosta Watch** → **Run workflow** を押し:
 
-- `test_line: true` → LINEに「✅ テスト通知」が届く
-- `debug: true` → HTMLスナップショットを `debug-snapshot-*` artifact として保存
+- `test_mail: true` → メールに「✅ テスト通知」が届く
+- `debug: true` → HTMLスナップショットを artifact として保存
 
-artifact をDLしてHTML中身を確認し、`AVAILABLE_KEYWORDS` / `UNAVAILABLE_KEYWORDS` が想定通り含まれるか確認する。
+artifact をDLしてHTML中身を確認し、`AVAILABLE_KEYWORDS` / `UNAVAILABLE_KEYWORDS` が想定通り含まれるか確認。
 
 ### 6. 監視対象を変える
 
-`config.json` の `target_url` と `label` を編集してpush。日付や人数を変えたければURLパラメータの `useDate=20260917` / `adultNum=2` / `stayingDays=1` を書き換える。
+`config.json` の `target_url` の URLパラメータ(`useDate=20260917`, `adultNum=2`, `stayingDays=1` 等)を書き換えてpush。
 
 -----
 
 ## 動作仕様
 
-|状態遷移                       |LINE通知       |
+|状態遷移                       |メール通知        |
 |---------------------------|-------------|
 |INIT → UNAVAILABLE         |❌            |
 |INIT → AVAILABLE           |✅            |
@@ -81,34 +97,7 @@ artifact をDLしてHTML中身を確認し、`AVAILABLE_KEYWORDS` / `UNAVAILABLE
 
 連投したい場合は `config.json` の `notify_on_unchanged_available` を `true` に。
 
------
-
-## GitHub Actions の注意点
-
-### スケジュール精度
-
-`cron: '*/5 * * * *'` と指定しても、GitHub Actions の schedule trigger は**ピーク時に15〜30分遅延**することがある。リアルタイム性が必要ならインターバルを短くしても効果薄。
-公平性のため最近は `*/5` 指定でも実質10〜15分間隔になるケースがある。
-
-### state.json の永続化(Actions cache 戦略)
-
-- 毎runで一意キー `mirakosta-state-${run_id}` で保存
-- 次回run開始時に `restore-keys: mirakosta-state-` で**最新の prefix一致 cache** を引っ張る
-- `cleanup-old-caches` ジョブで最新1件以外の cache を削除して **10GB枠を圧迫しないように**
-- 7日間アクセスがないとGitHubが自動削除するが、5分おき実行なら問題なし
-
-### ストレージ使用量
-
-- state.json: 数百バイト
-- pip cache: 数十MB
-- debug artifact(任意): 数百KB × retention 3日
-- **無料枠 500MB(Packagesと共有) に対して圧倒的に余裕**
-
-### 障害時の挙動
-
-- LINE API失敗時: ログにエラー、stateは更新せず次回再試行
-- ページ取得失敗時: ログにエラー、stateも更新せず
-- UNKNOWN連発時: workflow_dispatch で `debug: true` 実行 → artifact のHTMLを確認しキーワードを調整
+メール本文には対象ラベル・検出キーワード・検出時刻・予約URLが含まれる。スマホでメール通知をONにしておけばプッシュ通知と同等に使える。
 
 -----
 
@@ -118,16 +107,41 @@ artifact をDLしてHTML中身を確認し、`AVAILABLE_KEYWORDS` / `UNAVAILABLE
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
-# 環境変数 or config.json にトークンを設定して実行
-export LINE_CHANNEL_TOKEN=xxx
-export LINE_USER_ID=Uxxx
-python3 mirakosta_watch.py --test-line
+export SMTP_HOST=smtp.gmail.com
+export SMTP_PORT=587
+export SMTP_USER=you@gmail.com
+export SMTP_PASSWORD='xxxx xxxx xxxx xxxx'
+export MAIL_FROM=you@gmail.com
+export MAIL_TO=you@gmail.com
+
+python3 mirakosta_watch.py --test-mail
 python3 mirakosta_watch.py --debug
 ```
 
 -----
 
+## GitHub Actions の注意点
+
+### スケジュール精度
+
+`cron: '*/5 * * * *'` でも GitHub Actions の schedule trigger は**ピーク時に15〜30分遅延**することがある。リアルタイム性最優先なら自宅PC cronの方が確実。
+
+### state.json の永続化
+
+- 毎runで一意キー `mirakosta-state-${run_id}` で保存
+- 次回run開始時に `restore-keys: mirakosta-state-` で最新の prefix一致 cache を引っ張る
+- `cleanup-old-caches` ジョブで最新1件以外を削除して10GB枠を圧迫しない
+- 7日間アクセスがないとGitHubが自動削除するが、5分おき実行なら問題なし
+
+-----
+
 ## トラブルシュート
+
+### Gmailで `Username and Password not accepted` エラー
+
+- 通常のGoogleパスワードではなく **アプリパスワード** を使う
+- 2段階認証が有効になっているか確認
+- アプリパスワードはコピー時にスペースが入るが、貼り付け時は除去してもしなくても可
 
 ### `status=UNKNOWN` が連発する
 
@@ -157,13 +171,13 @@ def fetch_page(cfg, logger):
         return html
 ```
 
-### LINE通知が来ない
-
-1. workflow_dispatch で `test_line: true` を実行してLINE側の問題か切り分け
-1. Channel access token は **long-lived** か確認(short-livedは数時間で失効)
-1. Botを友だち追加しているか確認(していないと push 失敗)
-
 ### cron が動かない
 
-- Publicリポジトリで60日活動がないとscheduledワークフローが自動無効化される。リポジトリにcommitするか手動 Run workflow で活性化される
+- Publicリポジトリで60日活動がないとscheduledワークフローが自動無効化される。手動 Run workflow か commit すれば活性化
 - リポジトリのデフォルトブランチに `.github/workflows/watch.yml` がないと有効化されない
+
+### メールが届かない / 迷惑メールに入る
+
+- まずはActions のログで SMTP がエラーになっていないか確認
+- Gmail → Gmail 自送信は迷惑メール判定されにくい
+- 件名に絵文字 🎉 が入っているが、嫌なら `run_check` の `subject` を編集
