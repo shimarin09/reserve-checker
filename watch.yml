@@ -1,0 +1,117 @@
+name: MiraCosta Watch
+
+on:
+  schedule:
+    # 5分間隔(GitHub schedule は遅延ありで実質10〜15分間隔の場合も)
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      debug:
+        description: 'デバッグ実行(HTMLスナップショットを保存)'
+        type: boolean
+        default: false
+      test_line:
+        description: 'LINE通知のテスト送信'
+        type: boolean
+        default: false
+
+concurrency:
+  group: mirakosta-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write   # cache の write/delete に必要
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install deps
+        run: pip install -r requirements.txt
+
+      - name: Restore previous state
+        id: cache-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: mirakosta-state-${{ github.run_id }}
+          restore-keys: |
+            mirakosta-state-
+
+      - name: Test LINE (manual only)
+        if: github.event_name == 'workflow_dispatch' && inputs.test_line
+        env:
+          LINE_CHANNEL_TOKEN: ${{ secrets.LINE_CHANNEL_TOKEN }}
+          LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
+        run: python mirakosta_watch.py --test-line
+
+      - name: Run watch
+        if: '!(github.event_name == ''workflow_dispatch'' && inputs.test_line)'
+        env:
+          LINE_CHANNEL_TOKEN: ${{ secrets.LINE_CHANNEL_TOKEN }}
+          LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
+        run: |
+          if [ "${{ inputs.debug }}" = "true" ]; then
+            python mirakosta_watch.py --debug
+          else
+            python mirakosta_watch.py
+          fi
+
+      - name: Show state (for log)
+        if: always()
+        run: |
+          if [ -f state.json ]; then
+            echo "=== state.json ==="
+            cat state.json
+          fi
+
+      - name: Save new state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state.json
+          key: mirakosta-state-${{ github.run_id }}
+
+      - name: Upload debug snapshot (if any)
+        if: inputs.debug == true
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-snapshot-${{ github.run_id }}
+          path: debug/
+          if-no-files-found: ignore
+          retention-days: 3
+
+  cleanup-old-caches:
+    # 古いstate cacheを削除して10GB枠を圧迫しないようにする(直近1件のみ残す)
+    needs: watch
+    runs-on: ubuntu-latest
+    if: always()
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Delete stale caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set +e
+          # mirakosta-state- で始まる cache を新しい順に取得し、最新1件を除いて削除
+          gh cache list --repo "$GH_REPO" --key "mirakosta-state-" --limit 100 \
+            --json id,key,createdAt \
+            --jq 'sort_by(.createdAt) | reverse | .[1:] | .[].id' \
+            | while read -r cid; do
+                echo "deleting cache id=$cid"
+                gh cache delete "$cid" --repo "$GH_REPO" || true
+              done

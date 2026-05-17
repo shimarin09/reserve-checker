@@ -1,0 +1,7 @@
+state.json
+watch.log
+watch.log.*
+debug/
+__pycache__/
+*.pyc
+.venv/
