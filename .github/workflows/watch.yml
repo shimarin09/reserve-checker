@@ -39,14 +39,15 @@ jobs:
       - name: Install deps
         run: pip install -r requirements.txt
 
+      # === 修正版: 固定キーでキャッシュを安定化 ===
       - name: Restore previous state
         id: cache-restore
         uses: actions/cache/restore@v4
         with:
           path: state.json
-          key: mirakosta-state-${{ github.run_id }}
+          key: mirakosta-state
           restore-keys: |
-            mirakosta-state-
+            mirakosta-state
 
       - name: Test mail (manual only)
         if: github.event_name == 'workflow_dispatch' && inputs.test_mail
@@ -85,12 +86,13 @@ jobs:
             cat state.json
           fi
 
+      # === 修正版: 固定キーで毎回上書き保存 ===
       - name: Save new state
         if: always()
         uses: actions/cache/save@v4
         with:
           path: state.json
-          key: mirakosta-state-${{ github.run_id }}
+          key: mirakosta-state
 
       - name: Upload debug snapshot (if any)
         if: inputs.debug == true
@@ -100,25 +102,3 @@ jobs:
           path: debug/
           if-no-files-found: ignore
           retention-days: 3
-
-  cleanup-old-caches:
-    needs: watch
-    runs-on: ubuntu-latest
-    if: always()
-    permissions:
-      actions: write
-      contents: read
-    steps:
-      - name: Delete stale caches
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          set +e
-          gh cache list --repo "$GH_REPO" --key "mirakosta-state-" --limit 100 \
-            --json id,key,createdAt \
-            --jq 'sort_by(.createdAt) | reverse | .[1:] | .[].id' \
-            | while read -r cid; do
-                echo "deleting cache id=$cid"
-                gh cache delete "$cid" --repo "$GH_REPO" || true
-              done
