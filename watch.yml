@@ -2,7 +2,6 @@ name: MiraCosta Watch
 
 on:
   schedule:
-    # 5分間隔(GitHub schedule は遅延ありで実質10〜15分間隔の場合も)
     - cron: '*/5 * * * *'
   workflow_dispatch:
     inputs:
@@ -10,8 +9,8 @@ on:
         description: 'デバッグ実行(HTMLスナップショットを保存)'
         type: boolean
         default: false
-      test_line:
-        description: 'LINE通知のテスト送信'
+      test_mail:
+        description: 'メール送信のテスト'
         type: boolean
         default: false
 
@@ -25,7 +24,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      actions: write   # cache の write/delete に必要
+      actions: write
 
     steps:
       - name: Checkout
@@ -49,18 +48,28 @@ jobs:
           restore-keys: |
             mirakosta-state-
 
-      - name: Test LINE (manual only)
-        if: github.event_name == 'workflow_dispatch' && inputs.test_line
+      - name: Test mail (manual only)
+        if: github.event_name == 'workflow_dispatch' && inputs.test_mail
         env:
-          LINE_CHANNEL_TOKEN: ${{ secrets.LINE_CHANNEL_TOKEN }}
-          LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
-        run: python mirakosta_watch.py --test-line
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          MAIL_FROM: ${{ secrets.MAIL_FROM }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+          SMTP_USE_SSL: ${{ secrets.SMTP_USE_SSL }}
+        run: python mirakosta_watch.py --test-mail
 
       - name: Run watch
-        if: '!(github.event_name == ''workflow_dispatch'' && inputs.test_line)'
+        if: '!(github.event_name == ''workflow_dispatch'' && inputs.test_mail)'
         env:
-          LINE_CHANNEL_TOKEN: ${{ secrets.LINE_CHANNEL_TOKEN }}
-          LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          MAIL_FROM: ${{ secrets.MAIL_FROM }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+          SMTP_USE_SSL: ${{ secrets.SMTP_USE_SSL }}
         run: |
           if [ "${{ inputs.debug }}" = "true" ]; then
             python mirakosta_watch.py --debug
@@ -93,7 +102,6 @@ jobs:
           retention-days: 3
 
   cleanup-old-caches:
-    # 古いstate cacheを削除して10GB枠を圧迫しないようにする(直近1件のみ残す)
     needs: watch
     runs-on: ubuntu-latest
     if: always()
@@ -107,7 +115,6 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set +e
-          # mirakosta-state- で始まる cache を新しい順に取得し、最新1件を除いて削除
           gh cache list --repo "$GH_REPO" --key "mirakosta-state-" --limit 100 \
             --json id,key,createdAt \
             --jq 'sort_by(.createdAt) | reverse | .[1:] | .[].id' \

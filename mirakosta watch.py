@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """
 mirakosta_watch.py
-Hotel MiraCosta (DHM) のキャンセル空きを検出して LINE Messaging API でプッシュ通知する。
+Hotel MiraCosta (DHM) のキャンセル空きを検出して メール で通知する。
 
-GitHub Actions 想定の動作:
-  - secrets: LINE_CHANNEL_TOKEN, LINE_USER_ID は環境変数経由
-  - 監視対象 URL/ラベル: config.json (リポジトリにcommit)
+GitHub Actions 想定:
+  - secrets: SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, MAIL_FROM, MAIL_TO
+  - 監視対象 URL/ラベル: config.json
   - state.json: Actions cache で前回状態を引き継ぐ
 
-ローカル実行時:
+ローカル実行:
   python3 mirakosta_watch.py --debug
-  python3 mirakosta_watch.py --test-line
+  python3 mirakosta_watch.py --test-mail
   python3 mirakosta_watch.py --reset
 """
 from __future__ import annotations
@@ -22,10 +22,13 @@ import logging.handlers
 import os
 import random
 import re
+import smtplib
+import ssl
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
+from email.message import EmailMessage
 from pathlib import Path
 from typing import Optional
 
@@ -56,13 +59,17 @@ UNAVAILABLE_KEYWORDS = [
     "該当する宿泊プランはありません",
 ]
 
-LINE_PUSH_ENDPOINT = "https://api.line.me/v2/bot/message/push"
-
 
 @dataclass
 class Config:
-    line_channel_token: str
-    line_user_id: str
+    # SMTP 設定 (secrets / env で渡す想定)
+    smtp_host: str
+    smtp_port: int
+    smtp_user: str
+    smtp_password: str
+    mail_from: str
+    mail_to: list[str]  # カンマ区切り文字列も許容、loadで分割
+
     target_url: str
     label: str = "ミラコスタ"
     user_agent: str = (
@@ -71,35 +78,51 @@ class Config:
     )
     timeout_sec: int = 20
     notify_on_unchanged_available: bool = False
+    smtp_use_ssl: bool = False  # True: SMTPS(465), False: STARTTLS(587)
 
     @classmethod
     def load(cls, path: Path) -> "Config":
-        # 1. config.json から非秘匿値を読む(オプショナル)
         data: dict = {}
         if path.exists():
             data = json.loads(path.read_text(encoding="utf-8"))
 
-        # 2. 環境変数で上書き(GitHub Actions の secrets/vars 用)
+        # 環境変数で上書き
         env_map = {
-            "LINE_CHANNEL_TOKEN": "line_channel_token",
-            "LINE_USER_ID": "line_user_id",
+            "SMTP_HOST": "smtp_host",
+            "SMTP_PORT": "smtp_port",
+            "SMTP_USER": "smtp_user",
+            "SMTP_PASSWORD": "smtp_password",
+            "MAIL_FROM": "mail_from",
+            "MAIL_TO": "mail_to",
             "TARGET_URL": "target_url",
             "LABEL": "label",
+            "SMTP_USE_SSL": "smtp_use_ssl",
         }
         for env_key, attr in env_map.items():
-            if os.environ.get(env_key):
-                data[attr] = os.environ[env_key]
+            v = os.environ.get(env_key)
+            if v:
+                data[attr] = v
 
-        required = ["line_channel_token", "line_user_id", "target_url"]
+        # 型変換
+        if "smtp_port" in data:
+            data["smtp_port"] = int(data["smtp_port"])
+        if "smtp_use_ssl" in data and isinstance(data["smtp_use_ssl"], str):
+            data["smtp_use_ssl"] = data["smtp_use_ssl"].lower() in ("1", "true", "yes")
+        if "mail_to" in data and isinstance(data["mail_to"], str):
+            data["mail_to"] = [s.strip() for s in data["mail_to"].split(",") if s.strip()]
+
+        required = [
+            "smtp_host", "smtp_port", "smtp_user", "smtp_password",
+            "mail_from", "mail_to", "target_url",
+        ]
         missing = [k for k in required if not data.get(k)]
         if missing:
             sys.exit(
                 f"[ERROR] 必須項目が未設定: {missing}\n"
-                f"  GitHub Actions: secrets に LINE_CHANNEL_TOKEN / LINE_USER_ID を設定\n"
-                f"  ローカル: config.json に line_channel_token / line_user_id / target_url を設定"
+                f"  GitHub Actions: secrets に SMTP_HOST/SMTP_PORT/SMTP_USER/SMTP_PASSWORD/MAIL_FROM/MAIL_TO を設定\n"
+                f"  ローカル: config.json または環境変数で同名キーを設定"
             )
 
-        # dataclass で受け取れないキーは捨てる
         valid_keys = {f for f in cls.__dataclass_fields__}
         data = {k: v for k, v in data.items() if k in valid_keys}
         return cls(**data)
@@ -165,7 +188,6 @@ def fetch_page(cfg: Config, logger: logging.Logger) -> Optional[str]:
 
 
 def detect_status(html: str) -> tuple[str, list[str]]:
-    """status: 'AVAILABLE' / 'UNAVAILABLE' / 'UNKNOWN'"""
     text = re.sub(r"<script\b[^>]*>.*?</script>", "", html, flags=re.DOTALL | re.IGNORECASE)
     text = re.sub(r"<style\b[^>]*>.*?</style>", "", text, flags=re.DOTALL | re.IGNORECASE)
 
@@ -186,24 +208,30 @@ def detect_status(html: str) -> tuple[str, list[str]]:
     return "UNKNOWN", []
 
 
-def send_line(cfg: Config, text: str, logger: logging.Logger) -> bool:
-    headers = {
-        "Authorization": f"Bearer {cfg.line_channel_token}",
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "to": cfg.line_user_id,
-        "messages": [{"type": "text", "text": text[:4900]}],
-    }
+def send_mail(cfg: Config, subject: str, body: str, logger: logging.Logger) -> bool:
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = cfg.mail_from
+    msg["To"] = ", ".join(cfg.mail_to)
+    msg.set_content(body)
+
     try:
-        r = requests.post(LINE_PUSH_ENDPOINT, headers=headers, json=payload, timeout=15)
-        if r.status_code == 200:
-            logger.info("LINE push sent OK")
-            return True
-        logger.error(f"LINE push failed: {r.status_code} {r.text}")
-        return False
-    except requests.RequestException as e:
-        logger.error(f"LINE push exception: {e}")
+        if cfg.smtp_use_ssl:
+            ctx = ssl.create_default_context()
+            with smtplib.SMTP_SSL(cfg.smtp_host, cfg.smtp_port, context=ctx, timeout=20) as s:
+                s.login(cfg.smtp_user, cfg.smtp_password)
+                s.send_message(msg)
+        else:
+            with smtplib.SMTP(cfg.smtp_host, cfg.smtp_port, timeout=20) as s:
+                s.ehlo()
+                s.starttls(context=ssl.create_default_context())
+                s.ehlo()
+                s.login(cfg.smtp_user, cfg.smtp_password)
+                s.send_message(msg)
+        logger.info(f"mail sent to {cfg.mail_to}")
+        return True
+    except (smtplib.SMTPException, OSError) as e:
+        logger.error(f"smtp error: {e}")
         return False
 
 
@@ -227,7 +255,7 @@ def run_check(cfg: Config, logger: logging.Logger, debug: bool = False) -> None:
 
     if status == "UNKNOWN":
         logger.warning(
-            "status UNKNOWN — キーワード未一致。debug-snapshot ワークフローでHTML確認を。"
+            "status UNKNOWN — キーワード未一致。debug実行でHTML確認してください。"
         )
         state["last_unknown_at"] = datetime.now().isoformat(timespec="seconds")
         save_state(state)
@@ -242,14 +270,16 @@ def run_check(cfg: Config, logger: logging.Logger, debug: bool = False) -> None:
             should_notify = True
 
     if should_notify:
-        msg = (
-            f"🎉 空きが出ました!\n"
-            f"{cfg.label}\n"
-            f"検出: {', '.join(hits)}\n"
-            f"確認: {cfg.target_url}\n"
-            f"({now})"
+        subject = f"🎉 {cfg.label} に空きが出ました"
+        body = (
+            f"Hotel MiraCosta のキャンセル空きを検出しました。\n\n"
+            f"対象: {cfg.label}\n"
+            f"検出キーワード: {', '.join(hits)}\n"
+            f"検出時刻: {now}\n\n"
+            f"予約ページ:\n{cfg.target_url}\n\n"
+            f"※ 既に他者に取られている可能性があります。お急ぎください。\n"
         )
-        send_line(cfg, msg, logger)
+        send_mail(cfg, subject, body, logger)
         state["last_notified_at"] = now
 
     state["status"] = status
@@ -262,8 +292,8 @@ def run_check(cfg: Config, logger: logging.Logger, debug: bool = False) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--debug", action="store_true", help="HTMLスナップショットを保存")
-    parser.add_argument("--test-line", action="store_true", help="LINE通知のテスト送信のみ")
+    parser.add_argument("--debug", action="store_true", help="HTMLスナップショット保存")
+    parser.add_argument("--test-mail", action="store_true", help="メール送信テスト")
     parser.add_argument("--reset", action="store_true", help="状態ファイルをリセット")
     args = parser.parse_args()
 
@@ -276,10 +306,11 @@ def main() -> int:
         logger.info("state reset.")
         return 0
 
-    if args.test_line:
-        ok = send_line(
+    if args.test_mail:
+        ok = send_mail(
             cfg,
-            f"✅ mirakosta_watch テスト通知 ({datetime.now().isoformat(timespec='seconds')})",
+            "✅ mirakosta_watch テスト通知",
+            f"テスト送信です。\n時刻: {datetime.now().isoformat(timespec='seconds')}\n対象URL: {cfg.target_url}\n",
             logger,
         )
         return 0 if ok else 1
